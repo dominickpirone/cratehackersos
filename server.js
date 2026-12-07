@@ -1071,6 +1071,36 @@ async function getMailgunStats(cfg, fromDate, toDate, tag) {
   return sum;
 }
 
+// ---------- Eastern-time days ----------
+// The business day is Eastern time: the ledger's event_date_et column and the
+// home-screen sales widget both count days in ET. UTC days shift every sale
+// after 7–8 PM ET onto the next day.
+const ET_TZ = "America/New_York";
+const _etFmt = new Intl.DateTimeFormat("en-US", { timeZone: ET_TZ, hourCycle: "h23",
+  year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+function etParts(ms) {
+  const p = {}; for (const x of _etFmt.formatToParts(new Date(ms))) p[x.type] = x.value;
+  return p;
+}
+function etDateOf(ms) { const p = etParts(ms); return `${p.year}-${p.month}-${p.day}`; }
+function etOffsetMs(ms) {
+  const p = etParts(ms);
+  return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - ms;
+}
+// Epoch ms of 00:00 Eastern on a YYYY-MM-DD day. The offset is re-measured at the
+// candidate midnight because on DST-switch days midnight and midday differ by an hour.
+function etDayStartMs(day) {
+  const [y, m, d] = day.split("-").map(Number);
+  const utcMidnight = Date.UTC(y, m - 1, d);
+  const first = utcMidnight - etOffsetMs(utcMidnight + 12 * 3600000);
+  return utcMidnight - etOffsetMs(first);
+}
+// The ledger's event_timestamp is UTC with no zone marker ("2026-12-07 13:41:28").
+function ledgerTsMs(ts) {
+  const m = String(ts).match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?/);
+  return m ? Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)) : NaN;
+}
+
 // ---------- Sales ledger (Google Sheet CSV) ----------
 let _ledgerCache = { url: "", at: 0, rows: null };
 async function fetchLedger(url) {
@@ -1081,13 +1111,16 @@ async function fetchLedger(url) {
   const rows = parseCSV(text);
   const header = (rows[0] || []).map((h) => h.trim().toLowerCase());
   const ci = (n) => header.indexOf(n);
-  const idx = { ts: ci("event_timestamp"), type: ci("event_type"), product: ci("product_name"), email: ci("customer_email"), amount: ci("amount"), cur: ci("currency") };
+  const idx = { ts: ci("event_timestamp"), dateEt: ci("event_date_et"), type: ci("event_type"), product: ci("product_name"), email: ci("customer_email"), amount: ci("amount"), cur: ci("currency") };
   const out = [];
   for (const r of rows.slice(1)) {
     const ts = (r[idx.ts] || "").trim();
     if (!ts) continue;
+    const at = ledgerTsMs(ts);
+    const dateEt = (r[idx.dateEt] || "").trim().slice(0, 10);
     out.push({
-      ts, date: ts.slice(0, 10),
+      ts, at,
+      date: /^\d{4}-\d{2}-\d{2}$/.test(dateEt) ? dateEt : (isNaN(at) ? ts.slice(0, 10) : etDateOf(at)),
       type: (r[idx.type] || "").trim().toLowerCase(),
       product: (r[idx.product] || "").trim(),
       email: (r[idx.email] || "").trim().toLowerCase(),
@@ -1148,7 +1181,7 @@ function computeAttribution(campaigns, ledgerRows, windowDays) {
   for (const c of camps) result[c.id] = { revenue: 0, buyers: new Set() };
   const sales = ledgerRows.filter((r) => r.type === "sale");
   for (const s of sales) {
-    const st = Date.parse(s.ts.replace(" ", "T"));
+    const st = s.at;
     if (isNaN(st)) continue;
     let best = null;
     for (const c of camps) {
@@ -1982,8 +2015,9 @@ const server = http.createServer(async (req, res) => {
       if (p === "/api/funnel" && req.method === "GET") {
         const from = u.searchParams.get("from") || "";
         const to = u.searchParams.get("to") || "";
-        const fromTs = from ? new Date(from + "T00:00:00Z").getTime() : 0;
-        const toTs = to ? new Date(to + "T23:59:59Z").getTime() : Date.now();
+        // ET day boundaries, matching the ledger conversions merged in below
+        const fromTs = from ? etDayStartMs(from) : 0;
+        const toTs = to ? etDayStartMs(new Date(Date.parse(to + "T12:00:00Z") + 86400000).toISOString().slice(0, 10)) - 1 : Date.now();
         const fn = u.searchParams.get("funnel") || "level11";
         const result = aggregateFunnel(fromTs, toTs, fn);
         // Conversions come from the real Kartra ledger (the lander pixel can't see them).

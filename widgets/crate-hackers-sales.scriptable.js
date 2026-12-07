@@ -8,6 +8,15 @@
 //  your Kartra sales-ledger Google Sheet. Built to answer one question at a
 //  glance: are the ads actually driving sales / are we at least breaking even?
 //
+//  HOW IT COUNTS (so it reconciles with the sheet and with CHOS)
+//   - Days are Eastern time, from the sheet's event_date_et column. The
+//     event_timestamp column is UTC, so reading that column puts sales made
+//     after 7-8 PM ET on the next day.
+//   - Revenue and "sales" are paid rows only. $0 rows (free trials, comps) are
+//     shown as "+N free", so sales + free = the number of rows for that day.
+//   - iOS decides how often widgets refresh, so the widget can lag the sheet.
+//     "updated X ago" shows how old the numbers are.
+//
 //  HOW TO USE
 //   1. Install the free "Scriptable" app from the App Store.
 //   2. Open Scriptable, tap the + , paste this whole file in, name it
@@ -45,37 +54,6 @@ const C = {
   accent: new Color("#38bdf8"),
 };
 
-// ----------------------------- DATA -----------------------------------------
-async function getRows() {
-  const req = new Request(CSV_URL);
-  req.timeoutInterval = 20;
-  const text = await req.loadString();
-  return parseCSV(text);
-}
-
-// Minimal RFC-4180-ish CSV parser (handles quoted fields w/ commas like "1,200").
-function parseCSV(text) {
-  const rows = [];
-  let field = "", row = [], inQ = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (inQ) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') { field += '"'; i++; }
-        else inQ = false;
-      } else field += ch;
-    } else {
-      if (ch === '"') inQ = true;
-      else if (ch === ",") { row.push(field); field = ""; }
-      else if (ch === "\n") { row.push(field); rows.push(row); row = []; field = ""; }
-      else if (ch === "\r") { /* skip */ }
-      else field += ch;
-    }
-  }
-  if (field.length || row.length) { row.push(field); rows.push(row); }
-  return rows;
-}
-
 // ----------------------------- DATES (ET) -----------------------------------
 function etDateStr(date) {
   // en-CA formats as YYYY-MM-DD
@@ -95,40 +73,80 @@ function weekStart(dateStr) {
   const back = WEEK_STARTS_MONDAY ? (dow === 0 ? 6 : dow - 1) : dow;
   return addDays(dateStr, -back);
 }
+function shortDay(dateStr) {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  return new Intl.DateTimeFormat("en-US", { timeZone: "UTC", weekday: "short", month: "short", day: "numeric" })
+    .format(new Date(Date.UTC(y, m - 1, d)));
+}
 
-// ----------------------------- AGGREGATE ------------------------------------
-function aggregate(rows) {
-  const now = new Date();
+// ----------------------------- DATA -----------------------------------------
+async function getCSV() {
+  const req = new Request(CSV_URL);
+  req.timeoutInterval = 20;
+  return await req.loadString();
+}
+
+// Totals the ledger in one pass over the CSV text. Rows are never collected
+// into an array: widgets get a small memory budget and the ledger grows daily.
+// Handles quoted fields (commas, quotes and line breaks inside quotes).
+function aggregate(text, now) {
   const today = etDateStr(now);
   const yday = addDays(today, -1);
   const wkStart = weekStart(today);
 
-  // header -> column index map
-  const header = rows[0].map((h) => h.trim().toLowerCase());
-  const ix = (name) => header.indexOf(name);
-  const cType = ix("event_type");
-  const cDate = ix("event_date_et");
-  const cProd = ix("product_name");
-  const cAmt  = ix("amount");
-
-  const blank = () => ({ rev: 0, n: 0 });
+  const blank = () => ({ rev: 0, n: 0, free: 0 });
   const out = { today: blank(), yday: blank(), week: blank() };
 
-  for (let r = 1; r < rows.length; r++) {
-    const row = rows[r];
-    if (!row || row.length <= cAmt) continue;
-    if ((row[cType] || "").trim().toLowerCase() !== "sale") continue;
-    if (PRODUCT_FILTER && !PRODUCT_FILTER.test(row[cProd] || "")) continue;
+  let cType = -1, cDate = -1, cProd = -1, cAmt = -1, isHeader = true;
 
-    const amt = parseFloat(String(row[cAmt] || "").replace(/[^0-9.\-]/g, ""));
-    if (!(amt > 0)) continue; // skip $0 comps / test rows (matches funnel logic)
+  const addRow = (r) => {
+    if ((r[cType] || "").trim().toLowerCase() !== "sale") return;
+    if (PRODUCT_FILTER && !PRODUCT_FILTER.test(r[cProd] || "")) return;
+    const day = (r[cDate] || "").trim().slice(0, 10);
+    const amt = parseFloat(String(r[cAmt] || "").replace(/[^0-9.\-]/g, ""));
+    const paid = amt > 0; // $0 rows are free trials / comps: tallied, not revenue
+    const tally = (b) => { if (paid) { b.rev += amt; b.n++; } else b.free++; };
+    if (day === today) tally(out.today);
+    if (day === yday) tally(out.yday);
+    if (day >= wkStart && day <= today) tally(out.week);
+  };
 
-    const day = (row[cDate] || "").slice(0, 10);
-    if (day === today) { out.today.rev += amt; out.today.n++; }
-    if (day === yday)  { out.yday.rev  += amt; out.yday.n++; }
-    if (day >= wkStart && day <= today) { out.week.rev += amt; out.week.n++; }
+  let field = "", row = [], inQ = false;
+  const endRow = () => {
+    row.push(field); field = "";
+    if (isHeader) {
+      const header = row.map((h) => h.trim().toLowerCase());
+      cType = header.indexOf("event_type");
+      cDate = header.indexOf("event_date_et");
+      cProd = header.indexOf("product_name");
+      cAmt  = header.indexOf("amount");
+      // Fail loudly if the sheet's columns are renamed, instead of showing $0.
+      if (cType < 0 || cDate < 0 || cAmt < 0) throw new Error("Sheet columns changed — check event_type / event_date_et / amount");
+      isHeader = false;
+    } else if (row.length > cAmt) addRow(row);
+    row = [];
+  };
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQ) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { field += '"'; i++; }
+        else inQ = false;
+      } else field += ch;
+    } else {
+      if (ch === '"') inQ = true;
+      else if (ch === ",") { row.push(field); field = ""; }
+      else if (ch === "\n") endRow();
+      else if (ch === "\r") { /* skip */ }
+      else field += ch;
+    }
   }
+  if (field.length || row.length) endRow();
+  if (isHeader) throw new Error("The sheet came back empty");
+
   out.asOf = now;
+  out.day = today; // the ET day these totals are for
   out.weekStart = wkStart;
   return out;
 }
@@ -163,10 +181,8 @@ function money(n, cents = false) {
     maximumFractionDigits: cents ? 2 : 0,
   });
 }
-function timeStr(d) {
-  return new Intl.DateTimeFormat("en-US", {
-    timeZone: TIME_ZONE, hour: "numeric", minute: "2-digit",
-  }).format(d);
+function countLine(b) {
+  return `${b.n} ${b.n === 1 ? "sale" : "sales"}${b.free ? ` +${b.free} free` : ""}`;
 }
 
 // ----------------------------- WIDGET UI ------------------------------------
@@ -175,6 +191,21 @@ function bg(w) {
   g.colors = [C.bg1, C.bg2];
   g.locations = [0, 1];
   w.backgroundGradient = g;
+}
+// "updated 12 min ago" — the date is drawn by iOS and keeps counting between
+// refreshes, so a stale widget is obvious at a glance.
+function addUpdated(parent, date, size) {
+  const s = parent.addStack();
+  s.layoutHorizontally();
+  const font = Font.regularSystemFont(size);
+  const a = s.addText("updated ");
+  a.font = font; a.textColor = C.dim;
+  const d = s.addDate(date);
+  d.applyRelativeStyle();
+  d.font = font; d.textColor = C.dim; d.lineLimit = 1;
+  const b = s.addText(" ago");
+  b.font = font; b.textColor = C.dim;
+  return s;
 }
 function addAdLine(stack, revToday) {
   if (!(DAILY_AD_SPEND > 0)) return;
@@ -208,21 +239,24 @@ function buildSmall(w, d) {
   big.minimumScaleFactor = 0.5;
   big.lineLimit = 1;
 
-  const cnt = w.addText(`${d.today.n} ${d.today.n === 1 ? "sale" : "sales"}`);
+  const cnt = w.addText(countLine(d.today));
   cnt.font = Font.mediumSystemFont(13);
   cnt.textColor = C.ink;
+  cnt.lineLimit = 1;
+  cnt.minimumScaleFactor = 0.7;
 
   w.addSpacer(4);
   addAdLine(w, d.today.rev);
 
   w.addSpacer();
-  const foot = w.addText(`Wk ${money(d.week.rev)} · ${timeStr(d.asOf)}`);
+  const foot = w.addText(`Wk ${money(d.week.rev)}`);
   foot.font = Font.regularSystemFont(9);
   foot.textColor = C.dim;
   foot.lineLimit = 1;
+  addUpdated(w, d.asOf, 9);
 }
 
-function metricColumn(parent, label, rev, n, sublabel) {
+function metricColumn(parent, label, b, sublabel) {
   const col = parent.addStack();
   col.layoutVertically();
 
@@ -231,16 +265,23 @@ function metricColumn(parent, label, rev, n, sublabel) {
   l.textColor = C.accent;
   col.addSpacer(4);
 
-  const v = col.addText(money(rev));
+  const v = col.addText(money(b.rev));
   v.font = Font.boldSystemFont(30);
   v.textColor = C.ink;
   v.minimumScaleFactor = 0.5;
   v.lineLimit = 1;
 
-  const c = col.addText(`${n} ${n === 1 ? "sale" : "sales"}${sublabel ? "  ·  " + sublabel : ""}`);
+  const c = col.addText(countLine(b));
   c.font = Font.mediumSystemFont(12);
   c.textColor = C.dim;
   c.lineLimit = 1;
+  c.minimumScaleFactor = 0.7;
+  if (sublabel) {
+    const s = col.addText(sublabel);
+    s.font = Font.regularSystemFont(11);
+    s.textColor = C.dim;
+    s.lineLimit = 1;
+  }
   return col;
 }
 
@@ -253,9 +294,7 @@ function buildMedium(w, d) {
   title.font = Font.semiboldSystemFont(10);
   title.textColor = C.accent;
   top.addSpacer();
-  const t = top.addText(timeStr(d.asOf));
-  t.font = Font.regularSystemFont(10);
-  t.textColor = C.dim;
+  addUpdated(top, d.asOf, 10);
 
   w.addSpacer(10);
 
@@ -266,9 +305,9 @@ function buildMedium(w, d) {
   const ydDelta = d.yday.rev > 0
     ? `vs $${Math.round(d.yday.rev).toLocaleString("en-US")} yest`
     : "";
-  metricColumn(cols, "TODAY", d.today.rev, d.today.n, ydDelta);
+  metricColumn(cols, "TODAY", d.today, ydDelta);
   cols.addSpacer();
-  metricColumn(cols, WEEK_STARTS_MONDAY ? "THIS WEEK (Mon→)" : "THIS WEEK", d.week.rev, d.week.n, "");
+  metricColumn(cols, WEEK_STARTS_MONDAY ? "THIS WEEK (Mon→)" : "THIS WEEK", d.week, "");
 
   w.addSpacer(8);
   addAdLine(w, d.today.rev);
@@ -276,8 +315,8 @@ function buildMedium(w, d) {
   w.addSpacer();
   const foot = w.addText(
     DAILY_AD_SPEND > 0
-      ? `Live from Kartra ledger · ad spend ${money(DAILY_AD_SPEND)}/day`
-      : "Live from Kartra sales ledger · tap to open sheet"
+      ? `Kartra ledger · Eastern time · ad spend ${money(DAILY_AD_SPEND)}/day`
+      : "Kartra sales ledger · Eastern time · tap to open sheet"
   );
   foot.font = Font.regularSystemFont(9);
   foot.textColor = C.dim;
@@ -291,22 +330,33 @@ function buildError(w, msg, cached) {
   h.font = Font.semiboldSystemFont(9);
   h.textColor = C.accent;
   w.addSpacer(6);
-  if (cached) {
+  // Only show cached totals if they are for today (ET). A cache from before
+  // midnight would otherwise show yesterday's sales as today's.
+  const sameDay = cached && cached.day === etDateStr(new Date());
+  if (sameDay) {
     const t = w.addText(money(cached.today.rev));
     t.font = Font.boldSystemFont(30);
     t.textColor = C.ink;
-    const c = w.addText(`${cached.today.n} sales (cached)`);
+    const c = w.addText(`${countLine(cached.today)} (cached)`);
     c.font = Font.mediumSystemFont(12);
     c.textColor = C.dim;
+    c.lineLimit = 1;
   } else {
     const t = w.addText("Couldn’t load sales");
     t.font = Font.mediumSystemFont(13);
     t.textColor = C.ink;
+    if (cached && cached.day) {
+      const l = w.addText(`Last loaded ${shortDay(cached.day)}`);
+      l.font = Font.regularSystemFont(11);
+      l.textColor = C.dim;
+    }
   }
   w.addSpacer();
-  const e = w.addText(String(msg).slice(0, 60));
+  if (cached && cached.asOf) addUpdated(w, cached.asOf, 9);
+  const e = w.addText(String((msg && msg.message) || msg).slice(0, 60));
   e.font = Font.regularSystemFont(9);
   e.textColor = C.dim;
+  e.lineLimit = 2;
 }
 
 // ----------------------------- MAIN -----------------------------------------
@@ -317,24 +367,22 @@ async function main() {
 
   let data, err = null;
   try {
-    data = aggregate(await getRows());
+    data = aggregate(await getCSV(), new Date());
     saveCache(data);
   } catch (e) {
     err = e;
     data = loadCache();
   }
 
-  if (!data) {
-    buildError(w, err || "no data", null);
-  } else if (err) {
-    buildError(w, err, data);
+  if (err || !data) {
+    buildError(w, err || "no data", data);
   } else if (family === "small") {
     buildSmall(w, data);
   } else {
     buildMedium(w, data);
   }
 
-  // Refresh roughly every 15 min (iOS decides final cadence).
+  // Ask for a refresh in ~15 min (iOS decides the final cadence).
   w.refreshAfterDate = new Date(Date.now() + 15 * 60 * 1000);
 
   if (config.runsInWidget) {
