@@ -5,8 +5,9 @@
 //  CRATE HACKERS — Daily Sales Widget   (for the Scriptable iOS app)
 // ----------------------------------------------------------------------------
 //  Shows the running total of NEW sales today (and this week) pulled live from
-//  your Kartra sales-ledger Google Sheet. Built to answer one question at a
-//  glance: are the ads actually driving sales / are we at least breaking even?
+//  your Kartra sales-ledger Google Sheet, next to what Meta + Google ads cost
+//  over the same days. Built to answer one question at a glance: are the ads
+//  actually driving sales / are we at least breaking even?
 //
 //  HOW IT COUNTS (so it reconciles with the sheet and with CHOS)
 //   - Days are Eastern time, from the sheet's event_date_et column. The
@@ -16,6 +17,12 @@
 //     shown as "+N free", so sales + free = the number of rows for that day.
 //   - iOS decides how often widgets refresh, so the widget can lag the sheet.
 //     "updated X ago" shows how old the numbers are.
+//   - Ad spend comes from CHOS (os.cratehackers.com/api/adspend): Meta live
+//     from the Crate Hackers Software ad account (Eastern time), Google pushed
+//     hourly by a Google Ads Script (widgets/google-ads-spend.gs.js).
+//     "Ads $X · 1.8x" = ad spend for those days and sales ÷ spend. Green when
+//     sales cover the spend, red when they don't. All ledger sales count, so
+//     the ratio includes sales the ads didn't drive.
 //
 //  HOW TO USE
 //   1. Install the free "Scriptable" app from the App Store.
@@ -26,15 +33,16 @@
 //      Script: "Crate Hackers Sales".
 //   That's it. It refreshes itself through the day.
 //
-//  OPTIONAL — see if you're breaking even on ads:
-//   Set DAILY_AD_SPEND below to your average daily ad spend. The widget will
-//   show green when today's sales are above spend, red when below, plus ROAS.
+//  AD SPEND — needs the CHOS ad-spend token in a text file named
+//   crate-hackers-sales-token.txt next to this script (Scriptable's iCloud
+//   folder). Without it the widget shows sales only.
 // ============================================================================
 
 // ----------------------------- CONFIG ---------------------------------------
 const SHEET_ID  = "1nsgP56EOuIkxynvCK0Qn7XuqRk8Bm4aRgMl3JExNGec"; // your sales ledger
 const GID       = "0";          // first tab
-const DAILY_AD_SPEND = 0;       // <-- set to e.g. 500 to see break-even vs ads. 0 = off.
+const SPEND_URL = "https://os.cratehackers.com/api/adspend?days=40"; // Meta + Google spend by ET day
+const SPEND_TOKEN_FILE = "crate-hackers-sales-token.txt"; // holds the CHOS ad-spend token
 const WEEK_STARTS_MONDAY = true;// "this week" runs Mon -> today (false = Sun -> today)
 const PRODUCT_FILTER = null;    // null = ALL Crate Hackers products. Or e.g. /crate hackers/i
 const TIME_ZONE = "America/New_York"; // ledger dates are ET ("event_date_et")
@@ -84,6 +92,73 @@ async function getCSV() {
   const req = new Request(CSV_URL);
   req.timeoutInterval = 20;
   return await req.loadString();
+}
+
+// The ad-spend token lives in its own file so this script can be updated by
+// copying it over without losing the token.
+async function readSpendToken() {
+  try {
+    const fm = FileManager.iCloud();
+    const p = fm.joinPath(fm.documentsDirectory(), SPEND_TOKEN_FILE);
+    if (fm.fileExists(p)) {
+      await fm.downloadFileFromiCloud(p);
+      const t = fm.readString(p).trim();
+      if (t) return t;
+    }
+  } catch (e) {}
+  try {
+    const fm = FileManager.local();
+    const p = fm.joinPath(fm.documentsDirectory(), SPEND_TOKEN_FILE);
+    if (fm.fileExists(p)) return fm.readString(p).trim();
+  } catch (e) {}
+  return "";
+}
+
+async function getSpend() {
+  const token = await readSpendToken();
+  if (!token) return { status: "nosetup" };
+  const req = new Request(SPEND_URL);
+  req.headers = { Authorization: "Bearer " + token };
+  req.timeoutInterval = 20;
+  const j = await req.loadJSON();
+  // 503 = the server has no ad-spend token configured yet
+  if (req.response && req.response.statusCode === 503) return { status: "nosetup" };
+  if (!j || !j.ok || !j.days) throw new Error((j && j.error) || "Ad spend didn't load");
+  return { ...j, status: "ok" };
+}
+
+// Spend over [from, to] (ET days), from the sources that are working.
+// null when no source is usable, so the widget never shows a fake $0.
+function spendFor(sp, from, to) {
+  if (!sp || !sp.days) return null;
+  const useMeta = !!(sp.meta && sp.meta.connected && !sp.meta.error);
+  const useGoogle = !!(sp.google && sp.google.connected);
+  if (!useMeta && !useGoogle) return null;
+  let meta = 0, google = 0;
+  for (const day in sp.days) {
+    if (day < from || day > to) continue;
+    if (useMeta) meta += sp.days[day].meta || 0;
+    if (useGoogle) google += sp.days[day].google || 0;
+  }
+  return { meta, google, total: meta + google, useMeta, useGoogle };
+}
+
+function spendSummary(d) {
+  const sp = d.spend;
+  if (!sp || sp.status === "nosetup") return null;
+  const yd = addDays(d.day, -1);
+  const today = spendFor(sp, d.day, d.day);
+  if (!today) return null;
+  return { today, yday: spendFor(sp, yd, yd), week: spendFor(sp, d.weekStart, d.day) };
+}
+
+// Hours since the Google Ads Script last pushed, if that's longer than it
+// should be (it runs hourly). 0 = fine or not connected.
+function googleStaleHours(sp) {
+  const at = sp && sp.google && sp.google.updatedAt ? Date.parse(sp.google.updatedAt) : NaN;
+  if (isNaN(at)) return 0;
+  const h = (Date.now() - at) / 3600000;
+  return h > 3 ? Math.round(h) : 0;
 }
 
 // Totals the ledger in one pass over the CSV text. Rows are never collected
@@ -173,6 +248,20 @@ function loadCache() {
     return d;
   } catch (e) { return null; }
 }
+function spendCachePath() {
+  const fm = FileManager.local();
+  return fm.joinPath(fm.cacheDirectory(), "ch_spend_cache.json");
+}
+function saveSpendCache(sp) {
+  try { FileManager.local().writeString(spendCachePath(), JSON.stringify(sp)); } catch (e) {}
+}
+function loadSpendCache() {
+  try {
+    const fm = FileManager.local();
+    const p = spendCachePath();
+    return fm.fileExists(p) ? JSON.parse(fm.readString(p)) : null;
+  } catch (e) { return null; }
+}
 
 // ----------------------------- FORMAT ---------------------------------------
 function money(n, cents = false) {
@@ -207,17 +296,33 @@ function addUpdated(parent, date, size) {
   b.font = font; b.textColor = C.dim;
   return s;
 }
-function addAdLine(stack, revToday) {
-  if (!(DAILY_AD_SPEND > 0)) return;
-  const net = revToday - DAILY_AD_SPEND;
-  const roas = DAILY_AD_SPEND ? revToday / DAILY_AD_SPEND : 0;
-  const up = net >= 0;
-  const line = stack.addText(
-    `${up ? "▲" : "▼"} ${money(Math.abs(net))} ${up ? "over" : "under"} ad spend · ${roas.toFixed(1)}x`
-  );
-  line.font = Font.semiboldSystemFont(11);
-  line.textColor = up ? C.good : C.bad;
-  line.lineLimit = 1;
+// "Ads $1,310 · 1.8x" — spend for the same days, and sales ÷ spend.
+function addAdsLine(stack, rev, sp, size) {
+  if (!sp) return;
+  const label = sp.useMeta && sp.useGoogle ? "Ads" : sp.useMeta ? "Meta ads" : "Google ads";
+  const t = stack.addText(sp.total > 0
+    ? `${label} ${money(sp.total)} · ${(rev / sp.total).toFixed(1)}x`
+    : `${label} $0`);
+  t.font = Font.semiboldSystemFont(size);
+  t.textColor = sp.total > 0 ? (rev >= sp.total ? C.good : C.bad) : C.dim;
+  t.lineLimit = 1;
+  t.minimumScaleFactor = 0.7;
+}
+
+function footerText(d, S) {
+  const sp = d.spend;
+  if (!sp) return d.spendErr ? "Ad spend didn’t load · Kartra ledger · Eastern time" : "Kartra sales ledger · Eastern time";
+  if (sp.status === "nosetup") return "Kartra sales ledger · Eastern time · ad spend not set up";
+  if (!S) return "Ad spend: no source connected yet · Eastern time";
+  const t = S.today, parts = [];
+  if (t.useMeta && t.useGoogle) parts.push(`Meta ${money(t.meta)} + Google ${money(t.google)} today`);
+  else if (t.useGoogle) parts.push(`Google ${money(t.google)} today · Meta ${sp.meta && sp.meta.error ? "error" : "not connected"}`);
+  else parts.push(`Meta ${money(t.meta)} today · Google not connected`);
+  if (S.yday && S.yday.total > 0) parts.push(`yest ${(d.yday.rev / S.yday.total).toFixed(1)}x`);
+  const stale = googleStaleHours(sp);
+  if (stale) parts.push(`Google ${stale}h old`);
+  if (sp.status === "cached") parts.push("cached");
+  return parts.join(" · ");
 }
 
 function buildSmall(w, d) {
@@ -245,18 +350,20 @@ function buildSmall(w, d) {
   cnt.lineLimit = 1;
   cnt.minimumScaleFactor = 0.7;
 
+  const S = spendSummary(d);
   w.addSpacer(4);
-  addAdLine(w, d.today.rev);
+  if (S) addAdsLine(w, d.today.rev, S.today, 11);
 
   w.addSpacer();
-  const foot = w.addText(`Wk ${money(d.week.rev)}`);
+  const foot = w.addText(`Wk ${money(d.week.rev)}${S && S.week ? ` · ads ${money(S.week.total)}` : ""}`);
   foot.font = Font.regularSystemFont(9);
   foot.textColor = C.dim;
   foot.lineLimit = 1;
+  foot.minimumScaleFactor = 0.8;
   addUpdated(w, d.asOf, 9);
 }
 
-function metricColumn(parent, label, b, sublabel) {
+function metricColumn(parent, label, b, spend) {
   const col = parent.addStack();
   col.layoutVertically();
 
@@ -276,12 +383,7 @@ function metricColumn(parent, label, b, sublabel) {
   c.textColor = C.dim;
   c.lineLimit = 1;
   c.minimumScaleFactor = 0.7;
-  if (sublabel) {
-    const s = col.addText(sublabel);
-    s.font = Font.regularSystemFont(11);
-    s.textColor = C.dim;
-    s.lineLimit = 1;
-  }
+  if (spend) addAdsLine(col, b.rev, spend, 11);
   return col;
 }
 
@@ -290,7 +392,7 @@ function buildMedium(w, d) {
   w.setPadding(16, 18, 16, 18);
 
   const top = w.addStack();
-  const title = top.addText("CRATE HACKERS — NEW SALES");
+  const title = top.addText("CRATE HACKERS — SALES VS ADS");
   title.font = Font.semiboldSystemFont(10);
   title.textColor = C.accent;
   top.addSpacer();
@@ -302,25 +404,17 @@ function buildMedium(w, d) {
   cols.layoutHorizontally();
   cols.centerAlignContent();
 
-  const ydDelta = d.yday.rev > 0
-    ? `vs $${Math.round(d.yday.rev).toLocaleString("en-US")} yest`
-    : "";
-  metricColumn(cols, "TODAY", d.today, ydDelta);
+  const S = spendSummary(d);
+  metricColumn(cols, "TODAY", d.today, S && S.today);
   cols.addSpacer();
-  metricColumn(cols, WEEK_STARTS_MONDAY ? "THIS WEEK (Mon→)" : "THIS WEEK", d.week, "");
-
-  w.addSpacer(8);
-  addAdLine(w, d.today.rev);
+  metricColumn(cols, WEEK_STARTS_MONDAY ? "THIS WEEK (Mon→)" : "THIS WEEK", d.week, S && S.week);
 
   w.addSpacer();
-  const foot = w.addText(
-    DAILY_AD_SPEND > 0
-      ? `Kartra ledger · Eastern time · ad spend ${money(DAILY_AD_SPEND)}/day`
-      : "Kartra sales ledger · Eastern time · tap to open sheet"
-  );
+  const foot = w.addText(footerText(d, S));
   foot.font = Font.regularSystemFont(9);
   foot.textColor = C.dim;
   foot.lineLimit = 1;
+  foot.minimumScaleFactor = 0.8;
 }
 
 function buildError(w, msg, cached) {
@@ -372,6 +466,19 @@ async function main() {
   } catch (e) {
     err = e;
     data = loadCache();
+  }
+
+  // Ad spend is extra: if it fails, show sales anyway (with today's cached
+  // spend if there is one).
+  if (data && !err) {
+    try {
+      data.spend = await getSpend();
+      if (data.spend.status === "ok") saveSpendCache(data.spend);
+    } catch (e) {
+      data.spendErr = e;
+      const c = loadSpendCache();
+      if (c && c.today === data.day) data.spend = { ...c, status: "cached" };
+    }
   }
 
   if (err || !data) {

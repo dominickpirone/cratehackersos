@@ -77,6 +77,10 @@ function loadConfig() {
     // manual ad-spend fallback (used until a Meta token is set); editable in the July 4 view
     adSpendManual: (typeof cfg.adSpendManual === "number") ? cfg.adSpendManual
       : (process.env.ADSPEND_MANUAL ? parseFloat(process.env.ADSPEND_MANUAL) : null),
+    // Meta ad account(s) whose total daily spend feeds the sales widget (comma-separated ids)
+    metaAdAccountIds: cfg.metaAdAccountIds || process.env.META_AD_ACCOUNT_IDS || "706544896413478",
+    // shared secret for /api/adspend: the sales widget reads with it, the Google Ads Script pushes with it
+    adSpendToken: cfg.adSpendToken || process.env.ADSPEND_TOKEN || "",
     twilioAccountSid: cfg.twilioAccountSid || process.env.TWILIO_ACCOUNT_SID || "",
     twilioAuthToken: cfg.twilioAuthToken || process.env.TWILIO_AUTH_TOKEN || "",
     twilioFromNumbers: cfg.twilioFromNumbers || process.env.TWILIO_FROM_NUMBERS || "",
@@ -1491,6 +1495,47 @@ async function getMetaSpend(cfg, from, to) {
   return val;
 }
 
+// ---------- Daily ad spend (Meta + Google) for the sales widget ----------
+// Meta comes live from the Graph API: every campaign in the listed ad account(s),
+// one row per day. The Crate Hackers ad account runs on America/New_York, so its
+// days line up with the sales ledger's event_date_et.
+// Google Ads has no simple API key, so a Google Ads Script running inside the
+// account pushes daily cost here every hour (widgets/google-ads-spend.gs.js).
+function dayPlus(day, n) { return new Date(Date.parse(day + "T12:00:00Z") + n * 86400000).toISOString().slice(0, 10); }
+let _metaDailyCache = { key: "", at: 0, val: null };
+async function getMetaDailySpend(cfg, since, until) {
+  if (!cfg.metaAccessToken) return null;
+  const ids = String(cfg.metaAdAccountIds || "").split(/[\s,]+/).filter(Boolean);
+  if (!ids.length) return null;
+  const key = ids.join(",") + "|" + since + "|" + until;
+  if (_metaDailyCache.val && _metaDailyCache.key === key && Date.now() - _metaDailyCache.at < 600000) return _metaDailyCache.val;
+  const tr = encodeURIComponent(JSON.stringify({ since, until }));
+  const byDay = {};
+  for (const id of ids) {
+    const act = id.startsWith("act_") ? id : "act_" + id;
+    let url = `https://graph.facebook.com/v21.0/${act}/insights?level=account&fields=spend&time_increment=1&time_range=${tr}&limit=100&access_token=${encodeURIComponent(cfg.metaAccessToken)}`;
+    for (let page = 0; url && page < 10; page++) {
+      const r = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      const j = await r.json();
+      if (j.error) throw new Error((j.error && j.error.message) || "Meta API error");
+      for (const row of (j.data || [])) byDay[row.date_start] = (byDay[row.date_start] || 0) + (parseFloat(row.spend || "0") || 0);
+      url = j.paging && j.paging.next;
+    }
+  }
+  for (const d in byDay) byDay[d] = Math.round(byDay[d] * 100) / 100;
+  const val = { byDay };
+  _metaDailyCache = { key, at: Date.now(), val };
+  return val;
+}
+const GSPEND_FILE = path.join(DATA, "adspend-google.json");
+function loadGoogleSpend() { try { const d = JSON.parse(fs.readFileSync(GSPEND_FILE, "utf8")); return d && d.accounts ? d : { accounts: {} }; } catch { return { accounts: {} }; } }
+function saveGoogleSpend(d) { fs.mkdirSync(DATA, { recursive: true }); fs.writeFileSync(GSPEND_FILE, JSON.stringify(d, null, 2)); }
+function adSpendAuthOk(req, want) {
+  const got = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
+  const a = Buffer.from(got), b = Buffer.from(String(want));
+  return a.length === b.length && require("crypto").timingSafeEqual(a, b);
+}
+
 // Real conversions come from the Kartra sales ledger, not the pixel: Kartra's
 // post-purchase redirect bypasses the instrumented lander thank-you pages, so the
 // `conv` pixel never fires. We pull actual Level 11 sales (count + $) from the ledger
@@ -1952,6 +1997,58 @@ const server = http.createServer(async (req, res) => {
       const ad = { id: "ad_" + Date.now(), created: new Date().toISOString(), sourceUrl: (b.sourceUrl || "").trim(), mediaUrl: (b.mediaUrl || "").trim(), notes: (b.notes || "").trim(), transcript, ...analysis };
       const list = loadAds(); list.unshift(ad); saveAds(list);
       return send(res, 200, { ok: true, id: ad.id, summary: ad.summary });
+    }
+
+    // ----- daily ad spend for the sales widget (token-auth, no Google login) -----
+    // GET  /api/adspend?days=N   → Meta + Google spend per Eastern day
+    // POST /api/adspend/google   ← the Google Ads Script pushes {from, to, days:[{date, cost}]}
+    if (p === "/api/adspend" || p === "/api/adspend/google") {
+      const cfg = loadConfig();
+      if (!cfg.adSpendToken) return send(res, 503, { error: "Ad spend token not set on the server (ADSPEND_TOKEN)." });
+      if (!adSpendAuthOk(req, cfg.adSpendToken)) return send(res, 401, { error: "Bad token." });
+      const isDay = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ""));
+      if (p === "/api/adspend/google") {
+        if (req.method !== "POST") return send(res, 405, { error: "POST only" });
+        const b = await readBody(req);
+        if (!Array.isArray(b.days) || !isDay(b.from) || !isDay(b.to) || b.from > b.to || dayPlus(b.from, 120) < b.to)
+          return send(res, 400, { error: "Expected {from, to, days:[{date, cost}]} covering at most 120 days." });
+        const cid = String(b.customerId || "default").replace(/[^0-9a-z-]/gi, "").slice(0, 20) || "default";
+        const store = loadGoogleSpend();
+        const acct = store.accounts[cid] || { byDay: {} };
+        // the pushed window is authoritative: a day in it with no row spent $0
+        for (let d = b.from; d <= b.to; d = dayPlus(d, 1)) acct.byDay[d] = 0;
+        for (const row of b.days) {
+          const c = Number(row && row.cost);
+          if (row && isDay(row.date) && row.date >= b.from && row.date <= b.to && isFinite(c) && c >= 0) acct.byDay[row.date] = Math.round(c * 100) / 100;
+        }
+        acct.byDay = Object.fromEntries(Object.keys(acct.byDay).sort().slice(-120).map((d) => [d, acct.byDay[d]]));
+        acct.updatedAt = new Date().toISOString();
+        acct.timeZone = String(b.timeZone || "").slice(0, 64);
+        acct.through = b.to;
+        store.accounts[cid] = acct;
+        saveGoogleSpend(store);
+        return send(res, 200, { ok: true, account: cid, days: Object.keys(acct.byDay).length });
+      }
+      if (req.method !== "GET") return send(res, 405, { error: "GET only" });
+      const n = Math.min(Math.max(parseInt(u.searchParams.get("days"), 10) || 40, 1), 120);
+      const until = etDateOf(Date.now());
+      const since = dayPlus(until, -(n - 1));
+      const days = {};
+      for (let d = since; d <= until; d = dayPlus(d, 1)) days[d] = { meta: 0, google: 0 };
+      const meta = { connected: !!cfg.metaAccessToken, error: null };
+      try {
+        const m = await getMetaDailySpend(cfg, since, until);
+        if (m) for (const d in m.byDay) if (days[d]) days[d].meta = m.byDay[d];
+      } catch (e) { meta.error = String((e && e.message) || e).slice(0, 200); }
+      const gAccts = Object.values(loadGoogleSpend().accounts);
+      for (const a of gAccts) for (const d in (a.byDay || {})) if (days[d]) days[d].google = Math.round((days[d].google + a.byDay[d]) * 100) / 100;
+      const google = {
+        connected: gAccts.length > 0,
+        updatedAt: gAccts.map((a) => a.updatedAt || "").sort().pop() || null,
+        through: gAccts.map((a) => a.through || "").sort()[0] || null,
+        timeZones: [...new Set(gAccts.map((a) => a.timeZone).filter(Boolean))],
+      };
+      return send(res, 200, { ok: true, today: until, timeZone: ET_TZ, days, meta, google });
     }
 
     // ----- uploaded email images (PUBLIC — recipients load these straight from their inbox) -----
